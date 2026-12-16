@@ -37,7 +37,7 @@ jobs:
 
       - name: Run scraper script (incremental mode)
         run: |
-          python scripts/scrape.py --mode incremental --allow-fail
+          python scripts/scrape.py --mode incremental
 
       - name: Commit and push changes
         run: |
