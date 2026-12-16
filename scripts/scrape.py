@@ -12,8 +12,8 @@ DMMぱちタウン (p-town.dmm.com) ボーダーデータ取得スクリプト
    - incremental (デフォルト): 1ページ目の新着台のみを取得して既存データにマージ (GitHub Actions向け)
    - full (または --all): 全ページ (約103ページ) を取得して一括構築 (ローカル実行向け)
 3. 堅牢なフェイルセーフ:
-   - ネットワーク遮断や403等のエラー時でも、既存データを100%保護
-   - --allow-fail 指定時は、CI上で落ちずに既存データを維持して終了
+   - 取得に失敗した場合は保存を中断し、既存データを保護
+   - 一時的な通信エラーとHTTP 429/5xxのみ再試行し、403等は明示的に失敗
 --------------------------------------------------------------------------
 """
 
@@ -44,6 +44,7 @@ BACKUP_PATH = BASE_DIR / "data" / "borders.backup.json"
 # エンドポイント
 TOP_PAGE_URL = "https://p-town.dmm.com/machine_borders"
 API_BASE_URL = "https://p-town.dmm.com/ajax/machines/borders"
+MAX_RETRIES = 3
 
 COMMON_HEADERS = {
     "User-Agent": (
@@ -106,16 +107,41 @@ class P舍Client:
             print(f"[WARN] セッション初期化時に警告 (処理を続行します): {e}", file=sys.stderr)
             return False
 
+    @staticmethod
+    def _is_retryable_error(error: Exception) -> bool:
+        if requests is not None and isinstance(error, requests.exceptions.RequestException):
+            if isinstance(error, requests.exceptions.HTTPError):
+                status_code = error.response.status_code if error.response is not None else None
+                return status_code == 429 or (status_code is not None and 500 <= status_code < 600)
+            return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+
+        if isinstance(error, urllib.error.HTTPError):
+            return error.code == 429 or 500 <= error.code < 600
+        return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError))
+
     def get_json(self, url: str) -> Dict[str, Any]:
-        if self.use_requests:
-            resp = self.session.get(url, timeout=15)
-            resp.raise_for_status()
-            return resp.json()
-        else:
-            req = urllib.request.Request(url, headers=COMMON_HEADERS)
-            with self.opener.open(req, timeout=15) as resp:
-                content = resp.read().decode("utf-8")
-                return json.loads(content)
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                if self.use_requests:
+                    resp = self.session.get(url, timeout=15)
+                    resp.raise_for_status()
+                    return resp.json()
+
+                req = urllib.request.Request(url, headers=COMMON_HEADERS)
+                with self.opener.open(req, timeout=15) as resp:
+                    content = resp.read().decode("utf-8")
+                    return json.loads(content)
+            except Exception as error:
+                if attempt == MAX_RETRIES or not self._is_retryable_error(error):
+                    raise
+
+                delay_seconds = 2 ** attempt
+                print(
+                    f"[WARN] 一時的な取得エラーのため {delay_seconds} 秒後に再試行します "
+                    f"({attempt + 1}/{MAX_RETRIES}): {error}",
+                    file=sys.stderr,
+                )
+                time.sleep(delay_seconds)
 
 
 def parse_border_value(raw_text: Optional[str]) -> Tuple[Union[float, str], Optional[float], Dict[str, float]]:
@@ -450,7 +476,7 @@ def main():
     )
     parser.add_argument("--max-pages", type=int, default=None, help="取得する最大ページ数 (省略時はモード既定)")
     parser.add_argument("--delay", type=float, default=1.0, help="ページ間待機秒数 (デフォルト: 1.0秒)")
-    parser.add_argument("--allow-fail", action="store_true", help="通信エラー時も既存データを保護してexit 0で終了 (CI用)")
+    parser.add_argument("--allow-fail", action="store_true", help="取得エラー時も既存データを保護して正常終了")
     parser.add_argument("--dry-run", action="store_true", help="書き込みを行わないテスト実行")
     args = parser.parse_args()
 
